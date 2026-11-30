@@ -2,10 +2,22 @@
 
 Produces one `Measurement` per frame with the raw head rotation matrix, the
 shoulder-line (trunk) angles and simple quality flags.
+
+Speed: MediaPipe releases the Python GIL while a model runs, so the Pose model
+runs in its own worker thread, in parallel with the Face model
+(measured on an i7-14700: face 5.2 ms + pose 7.5 ms one after the other,
+7.8 ms per frame in parallel). Two modes:
+
+  sync  (video files): wait for the pose result of the SAME frame, so a video
+        always gives exactly the same numbers;
+  async (webcam):      never wait for pose; use its newest result if it is
+        recent (shoulders move slowly, and the trunk angle is filtered anyway).
 """
 from __future__ import annotations
 
 import math
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,10 +27,12 @@ import numpy as np
 from mediapipe.tasks.python import vision
 
 from . import geometry as g
+from .capture import RateMeter
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
 FACE_MODEL = MODEL_DIR / "face_landmarker.task"
 POSE_MODEL = MODEL_DIR / "pose_landmarker_lite.task"
+POSE_MAX_AGE_MS = 300     # async mode: older pose results are not used
 
 
 @dataclass
@@ -32,9 +46,78 @@ class Measurement:
     quality_msg: str | None = None       # key into i18n, e.g. "q_no_face"
 
 
+def _ema(old: float | None, new: float, k: float = 0.1) -> float:
+    return new if old is None else (1 - k) * old + k * new
+
+
+class _PoseWorker:
+    """Runs the Pose Landmarker on the newest submitted frame, in its own thread."""
+
+    def __init__(self, landmarker):
+        self.pose = landmarker
+        self._cond = threading.Condition()
+        self._job = None                  # (mp.Image, ts, w, h)
+        self._result = (-1, None, None)   # (ts, trunk, shoulders_px)
+        self._last_ts = -1
+        self._stop = False
+        self.ms: float | None = None      # EMA of the model time
+        self.meter = RateMeter(1.0)
+        self._thread = threading.Thread(target=self._run, name="pose", daemon=True)
+        self._thread.start()
+
+    def submit(self, image, ts: int, w: int, h: int):
+        with self._cond:
+            self._job = (image, ts, w, h)     # replaces an older job not started yet
+            self._cond.notify_all()
+
+    def latest(self):
+        with self._cond:
+            return self._result
+
+    def wait_for(self, ts: int, timeout: float = 2.0):
+        with self._cond:
+            self._cond.wait_for(lambda: self._result[0] >= ts or self._stop, timeout)
+            return self._result
+
+    def _run(self):
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._job is not None or self._stop)
+                if self._stop:
+                    return
+                image, ts, w, h = self._job
+                self._job = None
+            if ts <= self._last_ts:      # MediaPipe needs increasing timestamps
+                continue
+            self._last_ts = ts
+            t0 = time.perf_counter()
+            trunk, sh = None, None
+            try:
+                pr = self.pose.detect_for_video(image, ts)
+                if pr.pose_landmarks and pr.pose_world_landmarks:
+                    pn, pw = pr.pose_landmarks[0], pr.pose_world_landmarks[0]
+                    trunk = g.trunk_angles(pw, pn, w, h)
+                    ls, rs = pn[g.POSE_L_SHOULDER], pn[g.POSE_R_SHOULDER]
+                    sh = ((int(ls.x * w), int(ls.y * h)), (int(rs.x * w), int(rs.y * h)))
+            except Exception as e:  # keep the app alive; the face part still works
+                print(f"[pose] {e}")
+            self.ms = _ema(self.ms, 1000 * (time.perf_counter() - t0))
+            self.meter.tick()
+            with self._cond:
+                self._result = (ts, trunk, sh)
+                self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        self._thread.join(timeout=2.0)
+        self.pose.close()
+
+
 class Tracker:
     def __init__(self, use_pose: bool = True, face_model: Path = FACE_MODEL,
-                 pose_model: Path = POSE_MODEL):
+                 pose_model: Path = POSE_MODEL, pose_async: bool = False):
         for p in [face_model] + ([pose_model] if use_pose else []):
             if not Path(p).exists():
                 raise FileNotFoundError(
@@ -49,15 +132,26 @@ class Tracker:
                 min_face_presence_confidence=0.5,
                 min_tracking_confidence=0.5,
             ))
-        self.pose = None
+        self.pose_async = pose_async
+        self._pose = None
         if use_pose:
-            self.pose = vision.PoseLandmarker.create_from_options(
+            self._pose = _PoseWorker(vision.PoseLandmarker.create_from_options(
                 vision.PoseLandmarkerOptions(
                     base_options=base(model_asset_path=str(pose_model)),
                     running_mode=vision.RunningMode.VIDEO,
                     num_poses=1,
-                ))
+                )))
         self._last_ts = -1
+        self.face_ms: float | None = None
+
+    # timing info for the debug overlay
+    @property
+    def pose_ms(self):
+        return self._pose.ms if self._pose else None
+
+    @property
+    def pose_hz(self):
+        return self._pose.meter.rate if self._pose else None
 
     def process(self, frame_bgr: np.ndarray, timestamp_ms: int) -> Measurement:
         # MediaPipe VIDEO mode needs strictly increasing timestamps
@@ -67,8 +161,12 @@ class Tracker:
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         m = Measurement()
+        if self._pose is not None:
+            self._pose.submit(image, ts, w, h)      # runs while the face model runs
 
+        t0 = time.perf_counter()
         fr = self.face.detect_for_video(image, ts)
+        self.face_ms = _ema(self.face_ms, 1000 * (time.perf_counter() - t0))
         if fr.face_landmarks:
             lms = fr.face_landmarks[0]
             m.face_found = True
@@ -82,17 +180,17 @@ class Tracker:
         else:
             m.quality_msg = "q_no_face"
 
-        if self.pose is not None:
-            pr = self.pose.detect_for_video(image, ts)
-            if pr.pose_landmarks and pr.pose_world_landmarks:
-                pn, pw = pr.pose_landmarks[0], pr.pose_world_landmarks[0]
-                m.trunk = g.trunk_angles(pw, pn, w, h)
-                ls, rs = pn[g.POSE_L_SHOULDER], pn[g.POSE_R_SHOULDER]
-                m.shoulders_px = ((int(ls.x * w), int(ls.y * h)),
-                                  (int(rs.x * w), int(rs.y * h)))
+        if self._pose is not None:
+            if self.pose_async:
+                pts, trunk, sh = self._pose.latest()
+                if pts < 0 or ts - pts > POSE_MAX_AGE_MS:
+                    trunk, sh = None, None
+            else:
+                _, trunk, sh = self._pose.wait_for(ts)
+            m.trunk, m.shoulders_px = trunk, sh
         return m
 
     def close(self):
         self.face.close()
-        if self.pose is not None:
-            self.pose.close()
+        if self._pose is not None:
+            self._pose.close()

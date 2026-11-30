@@ -1,6 +1,8 @@
 """Measurement logic: calibration, smoothing, guided 6-movement flow, ROM.
 
 This module has no UI code so it can be unit-tested without a camera.
+All timings are in SECONDS (never frame counts), so the flow behaves the same
+at 15, 30 or 60 fps.
 """
 from __future__ import annotations
 
@@ -34,12 +36,29 @@ MOVEMENTS = [
     Movement("rot_right", "yaw", -1, 80.0, "yaw"),
 ]
 
-# Timings (seconds)
+# ---- calibration (seconds) ---------------------------------------------------
 T_CALIB_PREP = 3.0
 T_CALIB = 2.0
-T_PREP = 3.0
-T_MEASURE = 7.0
-T_RETURN = 2.5
+
+# ---- motion-triggered measurement --------------------------------------------
+# Older adults often read the instruction slowly, so the measurement does not run
+# on a fixed timer: it starts when the head really starts moving the right way.
+START_DEG = 6.0          # head moved this far in the asked direction ...
+T_START_HOLD = 0.2       # ... for this long (s) -> the measurement starts
+WRONG_DIR_DEG = 10.0     # this far the other way -> "other direction" hint
+T_REMIND = 10.0          # no movement yet after this long (s) -> reminder (the spoken
+                         # instruction itself takes 3-5 s, then leave time to start)
+T_WAIT_MAX = 20.0        # still nothing -> record "no movement" and go on
+PEAK_EPS_DEG = 1.0       # the maximum has to grow by this much to count as "still moving"
+T_HOLD = 1.5             # no new maximum for this long (s) -> held still at the end: done
+RETURNED_FRAC = 0.5      # back below half of the maximum -> came back early: done
+FALSE_START_DEG = 12.0   # a smaller movement that goes straight back (a glance at the
+                         # keyboard, a fidget) is not the measurement: wait again
+T_MEASURE_MAX = 12.0     # safety cap for one measurement (s)
+NEUTRAL_DEG = 8.0        # return phase: head this close to the start position ...
+T_NEUTRAL_HOLD = 0.4     # ... for this long (s) -> next movement
+T_RETURN_MIN = 1.5       # show "well done" + the value at least this long (s)
+T_RETURN_MAX = 6.0       # ... and at most this long
 
 COMP_THRESHOLD_DEG = 10.0      # trunk moved more than this -> compensation warning
 JUMP_REJECT_DEG = 35.0         # one-frame jump larger than this -> outlier frame
@@ -125,6 +144,9 @@ class MovementResult:
     total_frames: int = 0
     trunk_frames: int = 0
     skipped: bool = False
+    no_motion: bool = False             # no movement detected within T_WAIT_MAX
+    wait_s: float | None = None         # instruction shown -> movement started (s)
+    end_reason: str | None = None       # hold | returned | timeout | manual | small | no_motion
 
     @property
     def rom(self) -> float | None:
@@ -140,13 +162,35 @@ class MovementResult:
 
 
 class MovementRecorder:
-    def __init__(self, mv: Movement):
+    """Collects the samples of ONE movement window and keeps the maximum."""
+
+    def __init__(self, mv: Movement, t_start: float = 0.0, manual: bool = False):
         self.mv = mv
         self.res = MovementResult(mv.key)
+        self.t_start = t_start
+        self.manual = manual     # started with SPACE / Next instead of by the movement
+        self.t_peak = t_start    # last time the maximum grew by >= PEAK_EPS_DEG
+        self._peak_mark = None
         self.current = None      # current directional head angle
         self.current_neck = None
         self.trunk_now = None
         self.wrong_dir = False
+
+    @property
+    def peak(self) -> float | None:
+        """Largest directional head angle so far (drives the timing)."""
+        return self.res.rom_head
+
+    @property
+    def live_max(self) -> float | None:
+        """The maximum to show while measuring: neck (trunk removed) when known."""
+        return self.res.rom_neck if self.res.rom_neck is not None else self.res.rom_head
+
+    def hold_time(self, t: float) -> float:
+        """How long the maximum has not grown (0 until the head really moved)."""
+        if self.peak is None or self.peak < START_DEG:
+            return 0.0
+        return max(0.0, t - self.t_peak)
 
     def add(self, s: Sample):
         mv, res = self.mv, self.res
@@ -160,6 +204,8 @@ class MovementRecorder:
         self.wrong_dir = head < -12.0
         res.rom_head = head if res.rom_head is None else max(res.rom_head, head)
         res.rom_head_raw = raw if res.rom_head_raw is None else max(res.rom_head_raw, raw)
+        if self._peak_mark is None or head >= self._peak_mark + PEAK_EPS_DEG:
+            self._peak_mark, self.t_peak = head, s.t
         self.trunk_now = None
         self.current_neck = None
         if mv.comp_axis and s.trunk is not None:
@@ -189,6 +235,17 @@ class Flow:
     """Guided measurement state machine.
 
     phases: home -> calib_prep -> calib -> (prep -> measure -> return) x 6 -> result
+
+      prep    instruction + arrow; WAITS until the head starts moving the asked
+              way (>= START_DEG for T_START_HOLD). Reminder after T_REMIND,
+              "no movement" after T_WAIT_MAX. SPACE starts measuring by hand.
+      measure opened by the movement itself. Ends when the maximum has been
+              held for T_HOLD, or the head came back below RETURNED_FRAC of
+              it, or after T_MEASURE_MAX. A small movement that goes straight
+              back (< FALSE_START_DEG) is a false start: back to prep (its
+              maximum is kept in case nothing better comes).
+      return  "well done"; ends when the head is back near the start position
+              (after at least T_RETURN_MIN, at most T_RETURN_MAX).
     """
 
     def __init__(self, proc: AngleProcessor):
@@ -202,6 +259,14 @@ class Flow:
         self._calib_R, self._calib_trunk, self._calib_abs = [], [], []
         self.started_at: datetime | None = None
         self.finished = False
+        # prep / return state
+        self.reminder = False
+        self.wrong_dir = False
+        self._prep_t0 = 0.0
+        self._above_since = None
+        self._pending: list[Sample] = []
+        self._neutral_since = None
+        self._attempt: MovementRecorder | None = None   # best false start
 
     # ---- helpers -------------------------------------------------------
     @property
@@ -212,8 +277,15 @@ class Flow:
         return t - self.t_phase
 
     def duration(self):
-        return {"calib_prep": T_CALIB_PREP, "calib": T_CALIB, "prep": T_PREP,
-                "measure": T_MEASURE, "return": T_RETURN}.get(self.phase)
+        """Length of the fixed-time phases (the movement phases have none)."""
+        return {"calib_prep": T_CALIB_PREP, "calib": T_CALIB}.get(self.phase)
+
+    def directional(self, s: Sample | None) -> float | None:
+        """Head angle in the direction of the current movement (None if no face)."""
+        mv = self.movement
+        if mv is None or s is None or not s.valid:
+            return None
+        return mv.sign * s.head[mv.axis]
 
     def _go(self, phase, t):
         self.phase, self.t_phase = phase, t
@@ -230,11 +302,16 @@ class Flow:
         self._go("calib_prep", t)
 
     def next(self, t):
-        """SPACE: skip waiting / end the current measurement early."""
-        if self.phase in ("prep", "return", "calib_prep"):
-            self.t_phase = t - 1e3   # makes the timer expire on next update
+        """SPACE / Next: skip the countdown, start measuring now, end the
+        measurement now, or go on to the next movement."""
+        if self.phase == "calib_prep":
+            self.t_phase = t - 1e3   # makes the countdown expire on next update
+        elif self.phase == "prep":
+            self._start_measure(t, manual=True)
         elif self.phase == "measure":
-            self._finish_movement(t)
+            self._finish_movement(t, "manual")
+        elif self.phase == "return":
+            self._advance(t)
 
     def skip(self, t):
         if self.phase in ("prep", "measure", "return") and self.movement:
@@ -259,16 +336,81 @@ class Flow:
                     self._calib_trunk.append(m.trunk)
             if el >= T_CALIB:
                 self._finish_calib(t)
-        elif ph == "prep" and el >= T_PREP:
-            self.recorder = MovementRecorder(self.movement)
-            self._go("measure", t)
+        elif ph == "prep":
+            self._update_prep(s, t, el)
         elif ph == "measure":
-            self.recorder.add(s)
-            if el >= T_MEASURE:
-                self._finish_movement(t)
-        elif ph == "return" and el >= T_RETURN:
-            self._advance(t)
+            self._update_measure(s, t)
+        elif ph == "return":
+            self._update_return(s, t, el)
         return s
+
+    def _update_prep(self, s, t, el):
+        d = self.directional(s)
+        self.wrong_dir = d is not None and d <= -WRONG_DIR_DEG
+        self.reminder = el >= T_REMIND
+        if d is not None and d >= START_DEG:
+            if self._above_since is None:
+                self._above_since = t
+                self._pending = []
+            self._pending.append(s)
+            if t - self._above_since >= T_START_HOLD:
+                # the movement started at _above_since: those frames count too
+                self._start_measure(self._above_since)
+                for ps in self._pending:
+                    self.recorder.add(ps)
+                self._pending = []
+                return
+        else:
+            self._above_since = None
+            self._pending = []
+        if el >= T_WAIT_MAX:
+            if self._attempt is not None:     # only small movements: keep the best one
+                self.recorder = self._attempt
+                self._finish_movement(t, "small")
+            else:
+                self.results.append(MovementResult(self.movement.key, no_motion=True,
+                                                   end_reason="no_motion"))
+                self.recorder = None
+                self._enter_return(t)
+
+    def _start_measure(self, t, manual=False):
+        self.recorder = MovementRecorder(self.movement, t, manual)
+        self.recorder.res.wait_s = round(t - self._prep_t0, 2)
+        self.message = None
+        self.wrong_dir = False
+        self._go("measure", t)
+
+    def _update_measure(self, s, t):
+        rec = self.recorder
+        rec.add(s)
+        peak = rec.peak if rec.peak is not None else 0.0
+        d = self.directional(s)
+        if d is not None and not rec.manual and peak < FALSE_START_DEG and d < START_DEG / 2:
+            # false start: a small movement that went straight back -> wait again
+            if self._attempt is None or peak > (self._attempt.peak or 0.0):
+                self._attempt = rec
+            self.recorder = None
+            self.message = "msg_again"
+            self._above_since, self._pending = None, []
+            self._go("prep", self._prep_t0)       # the wait clock keeps running
+            return
+        if d is not None and peak >= FALSE_START_DEG and d <= RETURNED_FRAC * peak:
+            self._finish_movement(t, "returned")
+        elif rec.hold_time(t) >= T_HOLD:
+            self._finish_movement(t, "hold")
+        elif t - rec.t_start >= T_MEASURE_MAX:
+            self._finish_movement(t, "timeout")
+
+    def _update_return(self, s, t, el):
+        mv = self.movement
+        if s.valid and abs(s.head[mv.axis]) < NEUTRAL_DEG:
+            if self._neutral_since is None:
+                self._neutral_since = t
+        else:
+            self._neutral_since = None
+        back = self._neutral_since is not None and t - self._neutral_since >= T_NEUTRAL_HOLD
+        if (el >= T_RETURN_MIN and back) or el >= T_RETURN_MAX:
+            self._advance(t)
 
     def _finish_calib(self, t):
         if len(self._calib_R) < MIN_VALID_FRAMES:
@@ -286,20 +428,36 @@ class Flow:
             trunk0 = tuple(np.median(np.array(self._calib_trunk), axis=0))
         self.proc.set_calibration(R0, trunk0)
         self.message = None
-        self._go("prep", t)
+        self._enter_prep(t)
 
-    def _finish_movement(self, t):
-        self.results.append(self.recorder.finish())
-        self.recorder = None
+    def _enter_prep(self, t):
+        self._go("prep", t)
+        self._prep_t0 = t
+        self._above_since, self._pending = None, []
+        self._attempt = None
+        self.reminder = self.wrong_dir = False
+        self.message = None
+
+    def _enter_return(self, t):
         self._go("return", t)
+        self._neutral_since = None
+
+    def _finish_movement(self, t, reason):
+        res = self.recorder.finish()
+        res.end_reason = reason
+        self.results.append(res)
+        self.recorder = None
+        self._attempt = None
+        self._enter_return(t)
 
     def _advance(self, t):
         self.idx += 1
+        self.recorder = None
         if self.idx >= len(MOVEMENTS):
             self.finished = True
             self._go("result", t)
         else:
-            self._go("prep", t)
+            self._enter_prep(t)
 
     def to_dict(self) -> dict:
         return {
