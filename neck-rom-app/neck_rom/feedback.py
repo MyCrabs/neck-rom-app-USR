@@ -45,7 +45,8 @@ def rom_of(r) -> float | None:
         return None
     v = _get(r, "rom")
     if v is None:   # MovementResult has .rom as a property, dicts store it
-        v = _get(r, "rom_neck") if _get(r, "rom_neck") is not None else _get(r, "rom_head")
+        neck = _get(r, "rom_neck")
+        v = neck if (_get(r, "compensation") and neck is not None) else _get(r, "rom_head")
     return v
 
 

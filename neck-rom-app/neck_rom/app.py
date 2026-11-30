@@ -178,7 +178,7 @@ class ScreenSaver:
 def print_summary(flow):
     print("\n=== Results ===")
     print(f"{'movement':<11}{'rom':>7}{'head':>7}{'raw':>7}{'neck':>7}{'trunk':>7}  comp  "
-          f"{'wait':>5}  end       frames")
+          f"{'wait':>5}  end       {'frames':<20}rejected")
     fmt = lambda v: "   -  " if v is None else f"{v:6.1f} "  # noqa: E731
     for r in flow.results:
         if r.skipped:
@@ -188,9 +188,12 @@ def print_summary(flow):
             print(f"{r.key:<11}  (no movement detected)")
             continue
         wait = "  -  " if r.wait_s is None else f"{r.wait_s:5.1f}"
+        frames = f"{r.valid_frames}/{r.total_frames} (trunk {r.trunk_frames})"
+        rejected = " ".join(f"{k.removeprefix('q_')}:{n}"
+                            for k, n in sorted(r.rejected.items())) or "-"
         print(f"{r.key:<11}{fmt(r.rom)}{fmt(r.rom_head)}{fmt(r.rom_head_raw)}{fmt(r.rom_neck)}"
               f"{fmt(r.max_trunk)}  {'YES ' if r.compensation else 'no  '}  {wait}  "
-              f"{(r.end_reason or ''):<9} {r.valid_frames}/{r.total_frames} (trunk {r.trunk_frames})")
+              f"{(r.end_reason or ''):<9} {frames:<20}{rejected}")
 
 
 def _rel(p: Path) -> str:

@@ -598,6 +598,8 @@ class UI:
                       WHITE, "lm", bold=True)
 
         bad = sample is not None and not sample.valid and sample.reason
+        # valid frame but worth a word (e.g. "move closer"); never blocks measuring
+        hint = sample.hint if sample is not None and sample.valid else None
         if ph == "home":
             has_face = measurement is not None and measurement.face_found
             chips = [(tr("chip_face"), has_face)]
@@ -630,6 +632,8 @@ class UI:
                 self._message(img, instr, tr("msg_again"), sub_color=YELLOW, border=YELLOW)
             elif flow.reminder:
                 self._message(img, instr, tr("remind"), sub_color=YELLOW, border=YELLOW)
+            elif hint:
+                self._message(img, instr, tr(hint), sub_color=YELLOW)
             else:
                 self._message(img, instr, tr("prep_sub"))
         elif ph == "measure" and mv:
@@ -650,6 +654,8 @@ class UI:
                 self._message(img, tr(sample.reason), color=YELLOW)
             elif hold >= 0.35:
                 self._message(img, tr("hold"), color=GREEN)
+            elif hint:
+                self._message(img, tr("measuring"), tr(hint), sub_color=YELLOW)
             else:
                 self._message(img, tr("measuring"))
         elif ph == "return" and mv:

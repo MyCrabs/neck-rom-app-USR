@@ -81,7 +81,9 @@ During a 60–80° head rotation an older adult cannot see the screen, so the ap
 
 All timings are in seconds (never frame counts) and the One-Euro filter uses real timestamps, so the flow and the results are the same at 15, 30 or 60 fps (`tests/test_flow.py::test_same_result_at_any_fps`). The constants are at the top of `neck_rom/session.py`.
 
-Results are saved to `data/<user>/<timestamp>.json` with `rom_head` (filtered head angle), `rom_head_raw`, `rom_neck` (trunk subtracted), `max_trunk`, `compensation`, `no_motion`, `wait_s` (seconds from the instruction to the start of the movement — useful data on how long older adults need), `end_reason` (`hold` / `returned` / `timeout` / `manual` / `small` / `no_motion`) and the number of valid frames.
+Results are saved to `data/<user>/<timestamp>.json` with `rom_head` (filtered head angle), `rom_head_raw`, `rom_neck` (trunk subtracted), `max_trunk` (trunk actually subtracted), `max_trunk_raw` (Pose angle before the guards), `compensation`, `no_motion`, `wait_s` (seconds from the instruction to the start of the movement — useful data on how long older adults need), `end_reason` (`hold` / `returned` / `timeout` / `manual` / `small` / `no_motion`), the number of valid frames and `rejected` (rejected frames per reason). `rom` is `rom_neck` only when compensation was detected, otherwise `rom_head`.
+
+Trunk compensation guards (MediaPipe Pose partly infers shoulder depth from the head, so a head-only turn can make the shoulders appear to move 15–30°): trunk angles below 8° are ignored; for rotation, only as much trunk turn is counted as the 2D shoulder width narrowing supports (`acos(width / width_at_calibration)`, ignored if the width shrank less than 2%); and never more than half of the head angle is subtracted. "Move closer" is only a hint (based on forehead-to-chin face height); it does not reject frames.
 
 ### Result screen and comments
 

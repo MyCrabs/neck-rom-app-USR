@@ -5,6 +5,7 @@ start moving `reaction` seconds after it appears, move slowly to their maximum,
 hold until the app says "return", then come back. The measurement must start
 when THEY start, not on a fixed timer.
 """
+import math
 import random
 import sys
 from pathlib import Path
@@ -20,6 +21,8 @@ FPS = 30.0
 TARGET = 40.0
 R_SEAT = g.rot_y(6) @ g.rot_x(-4)      # person not exactly facing the camera
 TRUNK_SEAT = (3.0, -2.0)                # absolute shoulder angles at rest
+SHOULDER_W0 = 300.0                     # 2D shoulder width in pixels at rest
+TOO_FAR_FACE_H = 0.12                   # tracker.py: face_h_frac (/ image height) < 0.12
 
 
 def ramp(x):
@@ -33,16 +36,27 @@ class Person:
     instruction appeared (amount in the movement's direction, degrees). After
     the last keyframe the person holds until the app switches to "return",
     then comes back to 0 in `ramp_s` seconds.
+
+    trunk_extra: real trunk movement per key (head = neck + trunk); for rotations
+        the 2D shoulder width narrows by cos(trunk) as it would on camera.
+    pose_drift: fake trunk angle (fraction of the head angle) on the movement's
+        trunk axis, WITHOUT any change of shoulder width -- the MediaPipe Pose
+        artifact where shoulder depth follows the head.
+    face_height: face_h_frac reported by the tracker (< TOO_FAR_FACE_H -> "too far").
+    drop_every: every n-th frame during measure has no face (to count rejections).
     """
 
     def __init__(self, target=TARGET, reaction=3.0, ramp_s=1.5, trunk_extra=None,
-                 no_trunk=False, plan=None, noise=0.0, seed=0):
+                 no_trunk=False, plan=None, noise=0.0, seed=0, pose_drift=0.0,
+                 face_height=0.35, drop_every=0):
         self.target, self.reaction, self.ramp_s = target, reaction, ramp_s
         self.trunk_extra = {"rot_left": 20.0} if trunk_extra is None else trunk_extra
         self.no_trunk = no_trunk
         self.plan = plan
         self.noise = noise
         self.rng = random.Random(seed)
+        self.pose_drift, self.face_height, self.drop_every = pose_drift, face_height, drop_every
+        self._frame = 0
         self.idx, self.t_instr, self.t_ret, self.at_ret = None, None, None, 0.0
         self.amount = 0.0
 
@@ -74,6 +88,9 @@ class Person:
                 self.amount = self._scripted(mv.key, t - self.t_instr)
         else:
             self.amount = 0.0
+        self._frame += 1
+        if self.drop_every and flow.phase == "measure" and self._frame % self.drop_every == 0:
+            return Measurement(face_found=False, quality_msg="q_no_face")
         amount = self.amount + (self.rng.uniform(-self.noise, self.noise) if self.noise else 0.0)
         a = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
         trunk_amount = 0.0
@@ -84,15 +101,21 @@ class Person:
             if extra and full:
                 trunk_amount = extra * self.amount / full    # head = neck + trunk
         R = R_SEAT @ g.matrix_from_angles(a["yaw"], a["pitch"], a["roll"])
-        trunk = None
+        trunk, width = None, None
         if not self.no_trunk:
             ty, troll = TRUNK_SEAT
+            fake = self.pose_drift * self.amount
             if mv is not None and mv.comp_axis == "yaw":
-                ty += mv.sign * trunk_amount
+                ty += mv.sign * (trunk_amount + fake)
             elif mv is not None and mv.comp_axis == "roll":
-                troll += mv.sign * trunk_amount
+                troll += mv.sign * (trunk_amount + fake)
             trunk = (ty, troll)
-        return Measurement(face_found=True, R=R, nose_px=(320, 240), eye_dist_frac=0.15, trunk=trunk)
+            real_yaw = trunk_amount if (mv is not None and mv.comp_axis == "yaw") else 0.0
+            width = SHOULDER_W0 * math.cos(math.radians(real_yaw))
+        too_far = self.face_height < TOO_FAR_FACE_H
+        return Measurement(face_found=True, R=R, nose_px=(320, 240), eye_dist_frac=0.15,
+                           face_h_frac=self.face_height, trunk=trunk, shoulder_w=width,
+                           quality_msg="q_too_far" if too_far else None)
 
 
 def run_flow(person=None, fps=FPS, until_results=None, t_max=400.0, trace=None):
@@ -137,6 +160,8 @@ def test_full_flow_with_trunk_compensation():
     assert rl.max_trunk == pytest.approx(20, abs=1.5)
     for key in ("flexion", "extension", "tilt_left", "tilt_right", "rot_right"):
         assert res[key].compensation is False, key
+        assert res[key].rom == res[key].rom_head, key   # no compensation -> rom = head
+        assert res[key].rejected == {}, key
     # flexion / extension have no trunk compensation axis
     assert res["flexion"].rom_neck is None and res["extension"].rom_neck is None
     d = flow.to_dict()
@@ -251,6 +276,110 @@ def test_slow_creep_keeps_the_window_open():
     flow = run_flow(Person(plan=plan), until_results=1)
     r = first(flow, "flexion")
     assert r.rom == pytest.approx(45.0, abs=1.5) and r.end_reason == "hold"
+
+
+# ---- trunk compensation guards ----------------------------------------------
+def test_small_pose_drift_is_ignored():
+    """Fake trunk angle of 15% of the head angle (6 deg) stays inside the deadband."""
+    flow = run_flow(Person(trunk_extra={}, pose_drift=0.15))
+    for r in flow.results:
+        assert r.compensation is False, r.key
+        assert r.rom == r.rom_head == pytest.approx(TARGET, abs=1.5), r.key
+
+
+def test_head_only_rotation_with_pose_drift_is_not_compensation():
+    """Pose reports a 20 deg trunk turn but the 2D shoulder width does not change."""
+    flow = run_flow(Person(trunk_extra={}, pose_drift=0.5))
+    res = {r.key: r for r in flow.results}
+    for key in ("rot_left", "rot_right"):
+        r = res[key]
+        assert r.max_trunk_raw == pytest.approx(20, abs=1.5), key
+        assert r.max_trunk == 0.0, key
+        assert r.compensation is False, key
+        assert r.rom == r.rom_head == pytest.approx(TARGET, abs=1.5), key
+    # tilts have no width check, but never lose more than half of the head angle
+    for key in ("tilt_left", "tilt_right"):
+        r = res[key]
+        assert r.rom_neck >= 0.5 * r.rom_head - 0.5, key
+
+
+def test_trunk_subtraction_is_capped_at_half_the_head_angle():
+    flow = run_flow(Person(trunk_extra={"rot_left": 60.0}))       # head 100 = neck 40 + trunk 60
+    rl = next(r for r in flow.results if r.key == "rot_left")
+    assert rl.compensation is True
+    assert rl.rom_head == pytest.approx(100, abs=1.5)
+    assert rl.rom == rl.rom_neck == pytest.approx(50, abs=1.5)
+
+
+def _measure_rot_left(head_yaw, trunk_yaw, shoulders_narrow):
+    """Calibrate with shoulder_w=300 px, then hold rot_left at the given pose.
+
+    shoulders_narrow: True -> shoulder_w = 300*cos(trunk yaw) (real trunk turn);
+    False -> shoulder_w stays 300 (Pose trunk angle is an artifact of the head).
+    Angles ramp in over 1 s (to stay below the outlier-jump check), then hold 3 s.
+    """
+    neutral = Measurement(face_found=True, R=R_SEAT, nose_px=(320, 240), face_h_frac=0.35,
+                          trunk=TRUNK_SEAT, shoulder_w=300.0)
+    flow = S.Flow(S.AngleProcessor())
+    t = 0.0
+    flow.start(t)
+    while flow.phase in ("calib_prep", "calib"):
+        flow.update(neutral, t)
+        t += 1 / FPS
+    assert flow.proc.width0 == pytest.approx(300.0)
+    while flow.movement.key != "rot_left":
+        flow.skip(t)
+    flow.next(t)                                   # prep -> measure
+    flow.update(neutral, t)
+    assert flow.phase == "measure" and flow.movement.key == "rot_left"
+    t0 = t
+    while t - t0 < 4.0:
+        k = min(1.0, (t - t0) / 1.0)
+        sw = 300.0 * math.cos(math.radians(trunk_yaw * k)) if shoulders_narrow else 300.0
+        m = Measurement(face_found=True, R=R_SEAT @ g.matrix_from_angles(head_yaw * k, 0, 0),
+                        nose_px=(320, 240), face_h_frac=0.35,
+                        trunk=(TRUNK_SEAT[0] + trunk_yaw * k, TRUNK_SEAT[1]), shoulder_w=sw)
+        t += 1 / FPS
+        flow.update(m, t)
+    flow.next(t)                                   # end the measurement
+    return flow.results[-1]
+
+
+def test_real_trunk_rotation_narrows_shoulders_and_is_compensation():
+    # head 60 = neck 40 + trunk 20; shoulders narrow to 300*cos(20deg) px
+    r = _measure_rot_left(60.0, 20.0, shoulders_narrow=True)
+    assert r.compensation is True
+    assert r.max_trunk == pytest.approx(20, abs=1.5)
+    assert r.rom == r.rom_neck == pytest.approx(40, abs=1.5)
+
+
+def test_head_only_rotation_keeps_shoulder_width_and_is_not_compensation():
+    # Pose reports trunk yaw 20 deg, but the 2D shoulder width stays at 300 px
+    r = _measure_rot_left(40.0, 20.0, shoulders_narrow=False)
+    assert r.max_trunk_raw == pytest.approx(20, abs=1.5)
+    assert r.max_trunk == 0.0
+    assert r.compensation is False
+    assert r.rom == r.rom_head == pytest.approx(40, abs=1.5)
+
+
+def test_too_far_is_a_hint_not_a_rejection():
+    flow = run_flow(Person(trunk_extra={}, face_height=0.08))
+    assert flow.finished
+    for r in flow.results:
+        assert r.valid_frames > 40 and r.rejected == {}, r.key
+        assert r.rom == pytest.approx(TARGET, abs=1.5), r.key
+    s = S.AngleProcessor().update(Person(face_height=0.08).measurement(flow, 0.0), 0.0)
+    assert s.valid and s.hint == "q_too_far"
+
+
+def test_rejected_frames_are_counted_per_reason():
+    flow = run_flow(Person(drop_every=10))
+    assert flow.finished
+    for r in flow.results:
+        n = r.rejected.get("q_no_face", 0)
+        assert n >= 5, r.key           # ~3 s of measuring at 30 fps, 1 frame in 10 dropped
+        assert r.valid_frames + sum(r.rejected.values()) == r.total_frames, r.key
+    assert "rejected" in flow.to_dict()["results"][0]
 
 
 # ---- controls ------------------------------------------------------------------
