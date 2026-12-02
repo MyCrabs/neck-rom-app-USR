@@ -103,6 +103,8 @@ neck-rom-app/
   neck_rom/app.py        main loop, CLI, keys, JSON saving, CSV log
   neck_rom/storage.py    save / load sessions
   tools/make_test_video.py  builds a test video from portrait.jpg
+  tools/compare_paper_model.py  offline comparison: the paper's model vs MediaPipe on BIWI
+  docs/paper_vs_mediapipe.md    comparison results and figures for the poster
 ```
 
 ## 6. Limitations
@@ -110,9 +112,9 @@ neck-rom-app/
 - **Not a diagnostic device.** It is only meant for tracking trends yourself.
 - **Flexion / extension are not corrected for trunk movement** (that needs the hips in view, which a laptop webcam usually cannot see). This is future work.
 - `trunk_yaw` comes from `pose_world_landmarks` (depth estimated from a 2D image), so it is noisier than `trunk_roll`.
-- The head angle is built from a few landmarks (eyes, forehead, chin), not from a full 3D head model. Beyond about 60–70° of rotation the landmarks can become less accurate.
+- The head angle is built from a few landmarks (eyes, forehead, chin), not from a full 3D head model, so large rotations are less accurate. On the BIWI test images the error grows from 3.2° (head turned less than 30°) to 7.6° (50° or more), and the face is not found in 29 % of the images turned 50° or more ([neck-rom-app/docs/paper_vs_mediapipe.md](neck-rom-app/docs/paper_vs_mediapipe.md)).
 - The **reference values** (50/60/45/45/80/80° in [`neck-rom-app/neck_rom/session.py`](neck-rom-app/neck_rom/session.py)) are typical values for healthy adults; older adults are usually lower. **Cite a specific source** (e.g. the AMA Guides, or an age-stratified review) and adjust the numbers if needed before putting them on slides.
 - Small test group (2–3 older adults), not enough for statistical conclusions.
 - **Do not commit** the older adults' `neck-rom-app/data/` to a public repo ([`neck-rom-app/.gitignore`](neck-rom-app/.gitignore) already excludes it).
 
-Original paper: Chotikkakamthorn et al., *Computers in Biology and Medicine* 195, 110620 (2025). The paper's model is used for offline accuracy comparison; the demo uses MediaPipe because it runs in real time on an ordinary laptop CPU.
+Original paper: Chotikkakamthorn et al., *Computers in Biology and Medicine* 195, 110620 (2025). We retrained the paper's model with the authors' code and compared it offline with this app's MediaPipe head pose on the same BIWI test images: mean absolute error 3.40° (paper model) vs 3.56° (MediaPipe); MediaPipe is weaker when the head is turned 50° or more. Results, figures and limits of the comparison: [neck-rom-app/docs/paper_vs_mediapipe.md](neck-rom-app/docs/paper_vs_mediapipe.md) (script: [`neck-rom-app/tools/compare_paper_model.py`](neck-rom-app/tools/compare_paper_model.py)). The demo uses MediaPipe because it is several times faster on an ordinary laptop CPU (9 vs 55 ms per image in our test) and also gives the shoulders needed for trunk compensation.
